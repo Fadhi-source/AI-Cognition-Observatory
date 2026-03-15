@@ -3,7 +3,8 @@ import json
 import uuid
 from enum import Enum
 from typing import Dict, Any, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
 
 class NodeType(str, Enum):
     ANALYSIS = "ANALYSIS"
@@ -28,16 +29,17 @@ class CognitiveNode(BaseModel):
             raise ValueError('Label must be at most 3 words for DAG clarity.')
         return v
 
-    def __init__(self, **data):
-        super().__init__(**data)
-        # Auto-assign colors based on confidence and type if not provided
+    @model_validator(mode='after')
+    def assign_color(self):
         if not self.color:
             if self.type == NodeType.REFLECTION:
-                self.color = "#BF00FF"  # Pulse Purple (Self-Correction)
+                self.color = "#BF00FF"  # Pulse Purple
             elif self.confidence < 0.6:
-                self.color = "#FFB800"  # Tactical Amber (Low Confidence)
+                self.color = "#FFB800"  # Tactical Amber
             else:
-                self.color = "#00F0FF"  # Electric Cyan (High Confidence)
+                self.color = "#00F0FF"  # Electric Cyan
+        return self
+
 
 class GraphEvent(BaseModel):
     type: str  # e.g., 'NODE_CREATED', 'EDGE_CREATED', 'STREAM_COMPLETE'

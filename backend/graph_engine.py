@@ -1,102 +1,117 @@
 import asyncio
-import networkx as nx
-from typing import Tuple
-from backend.schemas import CognitiveNode, GraphEvent, NodeType
-from backend.connection_manager import manager
+import os
+from typing import TypedDict, List
+from dotenv import load_dotenv
 
-class CognitiveGraphEngine:
-    """
-    Orchestrates the Directed Acyclic Graph (DAG) using in-memory NetworkX layers.
-    Simulates LangGraph event updates leveraging throttled WebSockets.
-    Skill Category: 01-cognitive-orchestration.md
-    """
-    def __init__(self):
-        self._graph = nx.DiGraph()
+from langgraph.graph import StateGraph, END
+from langchain_groq import ChatGroq
+from langchain_core.prompts import ChatPromptTemplate
+from backend.schemas import CognitiveNode, GraphEvent
+from fastapi import WebSocket
 
-    def add_thought(self, node: CognitiveNode) -> CognitiveNode:
-        """Adds a discrete thought node into the NetworkX core state."""
-        self._graph.add_node(
-            node.id,
-            label=node.label,
-            type=node.type,
-            confidence=node.confidence,
-            metadata=node.metadata
+# Load the GROQ_API_KEY from your .env file
+load_dotenv()
+
+# Define the shared memory for the AI Agent
+class ObservatoryState(TypedDict):
+    query: str
+    nodes: List[CognitiveNode]
+    edges: List[tuple]
+    current_step: str
+
+class LiveCognitiveEngine:
+    """
+    The True LangGraph Brain powered by Groq LPUs. 
+    Routes a user query through discrete cognitive steps and streams the topological state.
+    """
+    def __init__(self, websocket: WebSocket):
+        self.ws = websocket
+        
+        # Initialize Groq using Llama 3 8B for extreme speed
+        self.llm = ChatGroq(
+            model="llama3-8b-8192", 
+            temperature=0.2,
+            api_key=os.getenv("GROQ_API_KEY")
         )
-        return node
+        
+        # Force the LLM to strictly output our Pydantic schema
+        self.structured_llm = self.llm.with_structured_output(CognitiveNode)
 
-    def add_connection(self, source: str, target: str) -> Tuple[str, str]:
-        """Connections nodes maintaining Directed Acyclic relationships."""
-        self._graph.add_edge(source, target)
-        return (source, target)
+    async def broadcast_thought(self, node: CognitiveNode, parent_id: str = None):
+        """Streams the parsed thought directly to the WebGL frontend."""
+        # 1. Send the Node
+        node_event = GraphEvent(type="NODE_CREATED", payload=node.model_dump(mode='json'))
+        await self.ws.send_json(node_event.model_dump(mode='json'))
+        
+        # Slight delay so the UI animation doesn't look like a chaotic explosion
+        await asyncio.sleep(0.3) 
 
-    async def execute_thought_stream(self):
-        """
-        Simulates node discrete triggers throttled at 800ms intervals.
-        Yields flow sequence: Analysis -> Hypothesis -> Evidence -> Reflection -> Synthesis.
-        """
-        nodes = [
-            CognitiveNode(
-                id="n1", 
-                label="Stream Ingest", 
-                type=NodeType.ANALYSIS, 
-                confidence=1.0, 
-                metadata={"source": "Logs"}
-            ),
-            CognitiveNode(
-                id="n2", 
-                label="Isolate Spikes", 
-                type=NodeType.HYPOTHESIS, 
-                confidence=0.8, 
-                metadata={"pattern": "Token spike"}
-            ),
-            CognitiveNode(
-                id="n3", 
-                label="Collect Nodes", 
-                type=NodeType.EVIDENCE, 
-                confidence=0.3, # Tactical Amber Low Confidence triggers automatically
-                metadata={"reason": "Shard missing"}
-            ),
-            CognitiveNode(
-                id="n4", 
-                label="Pivot Core", 
-                type=NodeType.REFLECTION, # Purple Pulse Self-Correction triggers automatically
-                confidence=0.8, 
-                metadata={"reason": "Weak evidence found, switching stream"}
-            ),
-            CognitiveNode(
-                id="n5", 
-                label="Alt Trigger", 
-                type=NodeType.HYPOTHESIS, 
-                confidence=0.9
-            ),
-            CognitiveNode(
-                id="n6", 
-                label="Verify Origin", 
-                type=NodeType.EVIDENCE, 
-                confidence=1.0
-            ),
-            CognitiveNode(
-                id="n7", 
-                label="Declare Anomaly", 
-                type=NodeType.SYNTHESIS, 
-                confidence=1.0
-            )
-        ]
+        # 2. Send the Edge if it connects to previous reasoning
+        if parent_id:
+            edge_event = GraphEvent(type="EDGE_CREATED", payload={"source": parent_id, "target": node.id})
+            await self.ws.send_json(edge_event.model_dump(mode='json'))
+            await asyncio.sleep(0.3)
 
-        edges = [("n1", "n2"), ("n2", "n3"), ("n3", "n4"), ("n4", "n5"), ("n5", "n6"), ("n6", "n7")]
+    # --- LANGGRAPH NODES ---
 
-        for i, node in enumerate(nodes):
-            self.add_thought(node)
-            # Broadcast node creation
-            await manager.broadcast(GraphEvent(type="NODE_CREATED", payload=node.model_dump()).model_dump())
-            await asyncio.sleep(0.8)
+    async def analyze_query(self, state: ObservatoryState):
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", "You are the Analysis sector of an AI. Deconstruct the user's query into a core problem space. Keep the label under 3 words. Set type to ANALYSIS."),
+            ("user", "Query: {query}")
+        ])
+        chain = prompt | self.structured_llm
+        thought = await chain.ainvoke({"query": state["query"]})
+        
+        await self.broadcast_thought(thought)
+        return {"nodes": [thought], "current_step": thought.id}
 
-            if i > 0:
-                src, tgt = edges[i-1]
-                self.add_connection(src, tgt)
-                # Broadcast edge creation
-                await manager.broadcast(GraphEvent(type="EDGE_CREATED", payload={"source": src, "target": tgt}).model_dump())
-                await asyncio.sleep(0.8)
+    async def generate_hypothesis(self, state: ObservatoryState):
+        parent_id = state["current_step"]
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", "Generate a plausible hypothesis for the query based on the initial analysis. Keep the label under 3 words. Set type to HYPOTHESIS."),
+            ("user", "Query: {query}")
+        ])
+        chain = prompt | self.structured_llm
+        thought = await chain.ainvoke({"query": state["query"]})
+        
+        await self.broadcast_thought(thought, parent_id)
+        return {"nodes": [thought], "current_step": thought.id}
 
-        # Complete Stream
-        await manager.broadcast(GraphEvent(type="STREAM_COMPLETE", payload={"total_nodes": len(nodes)}).model_dump())
+    async def synthesize_answer(self, state: ObservatoryState):
+        parent_id = state["current_step"]
+        prompt = ChatPromptTemplate.from_messages([
+            ("system", "Provide a final synthesis/answer to the query. Keep the label under 3 words. Set type to SYNTHESIS. Set confidence to 1.0."),
+            ("user", "Query: {query}")
+        ])
+        chain = prompt | self.structured_llm
+        thought = await chain.ainvoke({"query": state["query"]})
+        
+        await self.broadcast_thought(thought, parent_id)
+        return {"nodes": [thought], "current_step": thought.id}
+
+    # --- BUILD THE GRAPH ---
+    def build_graph(self):
+        workflow = StateGraph(ObservatoryState)
+        
+        workflow.add_node("analyze", self.analyze_query)
+        workflow.add_node("hypothesis", self.generate_hypothesis)
+        workflow.add_node("synthesize", self.synthesize_answer)
+
+        workflow.set_entry_point("analyze")
+        workflow.add_edge("analyze", "hypothesis")
+        workflow.add_edge("hypothesis", "synthesize")
+        workflow.add_edge("synthesize", END)
+
+        return workflow.compile()
+
+    async def execute(self, query: str):
+        graph = self.build_graph()
+        await graph.ainvoke({
+            "query": query,
+            "nodes": [],
+            "edges": [],
+            "current_step": None
+        })
+        
+        complete_event = GraphEvent(type="STREAM_COMPLETE", payload={"status": "done"})
+        await self.ws.send_json(complete_event.model_dump(mode='json'))
