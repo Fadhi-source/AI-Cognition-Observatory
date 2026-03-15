@@ -23,3 +23,9 @@ pip-delete-this-directory.txt
 .idea/
 .DS_Store
 Thumbs.db
+
+# Ignored Papers
+p2.md
+p3.md
+paper1.md
+
